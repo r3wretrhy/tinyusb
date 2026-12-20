@@ -472,6 +472,60 @@ void test_hid_parse_report_descriptor_collection_depth_overflow(void) {
   TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
 }
 
+// Report ID is a global item (HID 1.11 6.2.2.7): a later top-level collection that does not repeat it keeps the
+// one in effect, including one set inside the previous collection or before any collection. 0 is still "no Report ID".
+void test_parse_report_descriptor_report_id_persists(void) {
+  const uint8_t desc[] = {
+    0x85, 0x01,                               // REPORT_ID (1), before any collection
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0, // keyboard: no Report ID of its own
+    0x09, 0x02, 0xA1, 0x01, 0xC0,             // mouse: Report ID 1 still in effect
+    0x85, 0x04,                               // REPORT_ID (4)
+    0x09, 0x80, 0xA1, 0x01, 0xC0,             // system control
+    0x09, 0x06, 0xA1, 0x01, 0x85, 0x07, 0xC0, // keyboard again, Report ID set inside the collection
+    0x09, 0x02, 0xA1, 0x01, 0xC0,             // mouse: Report ID 7 still in effect
+  };
+
+  tuh_hid_report_info_t info[5];
+  TEST_ASSERT_EQUAL_UINT8(5, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_UINT8(1, info[0].report_id);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
+  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_KEYBOARD, info[0].usage);
+  TEST_ASSERT_EQUAL_UINT8(1, info[1].report_id);
+  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[1].usage);
+  TEST_ASSERT_EQUAL_UINT8(4, info[2].report_id);
+  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_SYSTEM_CONTROL, info[2].usage);
+  TEST_ASSERT_EQUAL_UINT8(7, info[3].report_id);
+  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_KEYBOARD, info[3].usage);
+  TEST_ASSERT_EQUAL_UINT8(7, info[4].report_id);
+  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[4].usage);
+}
+
+// PUSH/POP restores Report ID with the other globals. A Report ID changed between them does not leak, and the open
+// collection follows the restored value. An unbalanced POP is ignored.
+void test_parse_report_descriptor_report_id_push_pop(void) {
+  const uint8_t desc[] = {
+    0x85, 0x01,             // REPORT_ID (1)
+    0xA4, 0x85, 0x02, 0xB4, // PUSH, REPORT_ID (2), POP: 1 again
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0xC0,
+    0xA1, 0x01,             // collection opened on Report ID 1
+    0x85, 0x03,             //   REPORT_ID (3)
+    0xA4, 0x85, 0x04, 0xB4, //   PUSH, REPORT_ID (4), POP: 3 again, while the collection is open
+    0xC0,
+    0x09, 0x06, 0xA1, 0x01, 0xC0, // no Report ID: 3 still in effect
+    0xB4, 0x09, 0x02, 0xA1, 0x01, 0xC0, // unbalanced POP: ignored
+  };
+
+  tuh_hid_report_info_t info[4];
+  TEST_ASSERT_EQUAL_UINT8(4, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_UINT8(1, info[0].report_id);
+  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
+  TEST_ASSERT_EQUAL_UINT8(3, info[1].report_id);
+  TEST_ASSERT_EQUAL_UINT8(3, info[2].report_id);
+  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_KEYBOARD, info[2].usage);
+  TEST_ASSERT_EQUAL_UINT8(3, info[3].report_id);
+  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[3].usage);
+}
+
 // Usage Page is a global item (HID 1.11 6.2.2.7): a later top-level collection that does not repeat it uses the
 // one in effect, including one set inside the previous collection
 void test_parse_report_descriptor_usage_page_persists(void) {
