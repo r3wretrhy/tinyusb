@@ -35,7 +35,8 @@ enum {
 static const uint8_t midi_itf_desc[] = {TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1),
                                         TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)};
 
-static uint8_t *rx_ep_buf;
+static uint8_t *rx_ep_buf[CFG_TUH_MIDI];
+static uint8_t  rx_ep_buf_count;
 static uint8_t  edpt_open_count;
 static uint8_t  umount_count;
 
@@ -64,8 +65,8 @@ bool tu_edpt_stream_init(tu_edpt_stream_t *s, bool is_host, bool is_tx, bool ove
                          uint16_t ff_bufsize, uint8_t *ep_buf) {
   s->is_host = is_host;
   s->ep_buf  = ep_buf;
-  if (!is_tx) {
-    rx_ep_buf = ep_buf;
+  if (!is_tx && rx_ep_buf_count < CFG_TUH_MIDI) {
+    rx_ep_buf[rx_ep_buf_count++] = ep_buf;
   }
   return tu_fifo_config(&s->ff, ff_buf, ff_bufsize, overwritable);
 }
@@ -131,19 +132,24 @@ uint32_t tu_edpt_stream_read_xfer(tu_edpt_stream_t *s) {
 //--------------------------------------------------------------------+
 // Helper
 //--------------------------------------------------------------------+
+static void receive_packets_for(uint8_t idx, uint8_t daddr, const uint8_t *data, uint16_t len) {
+  memcpy(rx_ep_buf[idx], data, len);
+  TEST_ASSERT_TRUE(midih_xfer_cb(daddr, MIDI_EP_IN, XFER_RESULT_SUCCESS, len));
+}
+
 static void receive_packets(const uint8_t *data, uint16_t len) {
-  memcpy(rx_ep_buf, data, len);
-  TEST_ASSERT_TRUE(midih_xfer_cb(MIDI_DEV_ADDR, MIDI_EP_IN, XFER_RESULT_SUCCESS, len));
+  receive_packets_for(0, MIDI_DEV_ADDR, data, len);
 }
 
 //--------------------------------------------------------------------+
 // Tests
 //--------------------------------------------------------------------+
 void setUp(void) {
-  rx_ep_buf    = NULL;
-  umount_count = 0;
+  memset(rx_ep_buf, 0, sizeof(rx_ep_buf));
+  rx_ep_buf_count = 0;
+  umount_count    = 0;
   TEST_ASSERT_TRUE(midih_init());
-  TEST_ASSERT_NOT_NULL(rx_ep_buf);
+  TEST_ASSERT_NOT_NULL(rx_ep_buf[0]);
   TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
                     midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)midi_itf_desc, sizeof(midi_itf_desc)));
   TEST_ASSERT_TRUE(midih_set_config(MIDI_DEV_ADDR, MIDI_ITF_NUM));
@@ -476,4 +482,57 @@ void test_close_reports_umount_only_for_mounted_interface(void) {
                     midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)midi_itf_desc, sizeof(midi_itf_desc)));
   midih_close(MIDI_DEV_ADDR);
   TEST_ASSERT_EQUAL(1, umount_count);
+}
+
+// SysEx state is cleared on close so a newly mounted device does not accept orphan data bytes as SysEx
+void test_stream_read_clears_sysex_state_on_close(void) {
+  const uint8_t sysex_start[] = {0x04, 0xF0, 0x7E, 0x01};
+  receive_packets(sysex_start, sizeof(sysex_start));
+
+  uint8_t buf[8];
+  uint8_t cable_num = 0xFF;
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL(0, cable_num);
+
+  // Close mid-SysEx and remount
+  midih_close(MIDI_DEV_ADDR);
+  TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
+                    midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)midi_itf_desc, sizeof(midi_itf_desc)));
+  TEST_ASSERT_TRUE(midih_set_config(MIDI_DEV_ADDR, MIDI_ITF_NUM));
+
+  // Data bytes without a new SysEx start must be discarded
+  const uint8_t orphan_data[] = {0x04, 0x02, 0x03, 0x04};
+  receive_packets(orphan_data, sizeof(orphan_data));
+  TEST_ASSERT_EQUAL(0, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+}
+
+// Two interfaces streaming on the same cable number must keep independent SysEx state
+void test_stream_read_interleaved_sysex_two_interfaces(void) {
+  const uint8_t dev2_addr = MIDI_DEV_ADDR + 1;
+  TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
+                    midih_open(0, dev2_addr, (const tusb_desc_interface_t *)midi_itf_desc, sizeof(midi_itf_desc)));
+  TEST_ASSERT_TRUE(midih_set_config(dev2_addr, MIDI_ITF_NUM));
+
+  uint8_t buf[8];
+  uint8_t cable_num = 0xFF;
+
+  // Interface 0 starts SysEx on cable 0
+  const uint8_t itf0_start[] = {0x04, 0xF0, 0x01, 0x02};
+  receive_packets_for(0, MIDI_DEV_ADDR, itf0_start, sizeof(itf0_start));
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(((const uint8_t[]){0xF0, 0x01, 0x02}), buf, 3);
+
+  // Interface 1 receives a channel message on cable 0 (must not clear interface 0's SysEx state)
+  const uint8_t itf1_note[] = {0x09, 0x90, 0x3C, 0x7F};
+  receive_packets_for(1, dev2_addr, itf1_note, sizeof(itf1_note));
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(1, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(((const uint8_t[]){0x90, 0x3C, 0x7F}), buf, 3);
+
+  // Interface 0 continues and finishes SysEx on cable 0
+  const uint8_t itf0_end[] = {0x07, 0x03, 0x04, 0xF7};
+  receive_packets_for(0, MIDI_DEV_ADDR, itf0_end, sizeof(itf0_end));
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(((const uint8_t[]){0x03, 0x04, 0xF7}), buf, 3);
+
+  midih_close(dev2_addr);
 }

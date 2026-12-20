@@ -49,6 +49,7 @@ typedef struct {
   // callers can use the Stream interface with single-byte read/write calls.
   midi_driver_stream_t stream_write;
   midi_driver_stream_t stream_read;
+  uint16_t cable_sysex_in_progress; // bit i is set if received MIDI_STATUS_SYSEX_START but not MIDI_STATUS_SYSEX_END
   #endif
 
   // Endpoint stream
@@ -135,6 +136,7 @@ void midih_close(uint8_t daddr) {
 #if CFG_TUH_MIDI_STREAM_API
       tu_memclr(&p_midi->stream_read, sizeof(p_midi->stream_read));
       tu_memclr(&p_midi->stream_write, sizeof(p_midi->stream_write));
+      p_midi->cable_sysex_in_progress = 0;
 #endif
       tu_edpt_stream_close(&p_midi->ep_stream.rx);
       tu_edpt_stream_close(&p_midi->ep_stream.tx);
@@ -192,6 +194,9 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
   tu_edpt_stream_close(&p_midi->ep_stream.tx);
   p_midi->rx_cable_count = 0;
   p_midi->tx_cable_count = 0;
+#if CFG_TUH_MIDI_STREAM_API
+  p_midi->cable_sysex_in_progress = 0;
+#endif
 
   tuh_midi_descriptor_cb_t desc_cb = { 0 };
   desc_cb.jack_num = 0;
@@ -577,7 +582,6 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
   }
   *p_cable_num = (one_byte >> 4) & 0xf;
   uint32_t nread = tu_edpt_stream_read(&p_midi->ep_stream.rx, p_midi->stream_read.buffer, 4);
-  static uint16_t cable_sysex_in_progress;// bit i is set if received MIDI_STATUS_SYSEX_START but not MIDI_STATUS_SYSEX_END
   while (nread == 4 && bytes_buffered < bufsize) {
     *p_cable_num = (p_midi->stream_read.buffer[0] >> 4) & 0x0f;
     uint8_t bytes_to_add_to_stream = 0;
@@ -587,17 +591,17 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
       uint16_t cable_mask = (uint16_t) (1 << *p_cable_num);
       if (status <= MIDI_MAX_DATA_VAL || status == MIDI_STATUS_SYSEX_START) {
         if (status == MIDI_STATUS_SYSEX_START) {
-          cable_sysex_in_progress |= cable_mask;
+          p_midi->cable_sysex_in_progress |= cable_mask;
         }
         // only add the packet if a sysex message is in progress
-        if (cable_sysex_in_progress & cable_mask) {
+        if (p_midi->cable_sysex_in_progress & cable_mask) {
           ++bytes_to_add_to_stream;
           for (uint8_t i = 2; i < 4; i++) {
             if (p_midi->stream_read.buffer[i] <= MIDI_MAX_DATA_VAL) {
               ++bytes_to_add_to_stream;
             } else if (p_midi->stream_read.buffer[i] == MIDI_STATUS_SYSEX_END) {
               ++bytes_to_add_to_stream;
-              cable_sysex_in_progress &= (uint16_t) ~cable_mask;
+              p_midi->cable_sysex_in_progress &= (uint16_t) ~cable_mask;
               i = 4;// force the loop to exit; I hate break statements in loops
             }
           }
@@ -623,7 +627,7 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
           default:
             break;// Should not get this
         }
-        cable_sysex_in_progress &= (uint16_t) ~cable_mask;
+        p_midi->cable_sysex_in_progress &= (uint16_t) ~cable_mask;
       } else if (status < MIDI_STATUS_SYSREAL_TIMING_CLOCK) {
         switch (status) {
           case MIDI_STATUS_SYSCOM_TIME_CODE_QUARTER_FRAME:
@@ -640,7 +644,7 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
           default:
             break;
         }
-        cable_sysex_in_progress &= (uint16_t) ~cable_mask;
+        p_midi->cable_sysex_in_progress &= (uint16_t) ~cable_mask;
       } else {
         // Real-time message: can be inserted into a sysex message,
         // so do don't clear cable_sysex_in_progress bit
